@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import AppKit
 import UniformTypeIdentifiers
+import IOKit
 
 // ============================================================
 // 磁盘查看工具Pro v2 — SMART 全维度信息 + 深度性能测试
@@ -979,6 +980,10 @@ final class DiskStore: ObservableObject {
     @Published var lastUpdated: Date? = nil
     @Published var autoRefresh = true
     @Published var enginePath = locateSmartctl()
+    /// 桌面浮窗开关（持久化）
+    @Published var showFloatingPanel: Bool = UserDefaults.standard.bool(forKey: "showFloatingPanel") {
+        didSet { UserDefaults.standard.set(showFloatingPanel, forKey: "showFloatingPanel") }
+    }
     /// 截图期间临时置真：展开所有内嵌滚动区/折叠区，保证截图包含全部信息
     @Published var captureExpands = false
 
@@ -1204,15 +1209,36 @@ struct ContentView: View {
                 }
                 .help("一键截取当前磁盘全部信息（含滚动区、属性表、原始报告全量）并保存 PNG")
             }
+            ToolbarItem(placement: .automatic) {
+                Toggle(isOn: $store.showFloatingPanel) {
+                    Label("浮窗", systemImage: "thermometer")
+                }
+                .toggleStyle(.button)
+                .help("桌面浮窗：外置盘温度与读写速率（置于桌面层，不遮挡窗口）")
+            }
         }
         .onAppear {
             store.refresh()
         }
         .onChange(of: store.lastUpdated) {
             if selection == nil { selection = store.disks.first?.id }
+            if store.showFloatingPanel && !FloatingPanelController.shared.isVisible { syncFloatingPanel() }
+        }
+        .onChange(of: store.showFloatingPanel) {
+            syncFloatingPanel()
         }
         .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
             if store.autoRefresh && !store.isScanning { store.refresh() }
+        }
+    }
+
+    /// 同步桌面浮窗状态：优先监控外置盘
+    private func syncFloatingPanel() {
+        if store.showFloatingPanel {
+            let target = store.disks.first(where: { !$0.internalDisk }) ?? store.disks.first
+            FloatingPanelController.shared.show(disk: target, engine: store.enginePath)
+        } else {
+            FloatingPanelController.shared.hide()
         }
     }
 
@@ -1926,6 +1952,247 @@ func saveFullScreenshot(_ image: NSImage, disk: DiskHealth) {
     }
 }
 
+// MARK: - 桌面浮窗（外置盘温度与关键功耗指标）
+
+/// IOKit 读取整盘累计 I/O 字节数（两轮差分得到实时速率，无进程开销）
+func blockIOStats(bsdName: String) -> (read: Int64, write: Int64)? {
+    var iter = io_iterator_t()
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMedia"), &iter) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(iter) }
+    var media = IOIteratorNext(iter)
+    while media != 0 {
+        defer { IOObjectRelease(media); media = IOIteratorNext(iter) }
+        guard let bsd = IORegistryEntryCreateCFProperty(media, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+              bsd == bsdName else { continue }
+        // 向上遍历父服务找到 IOBlockStorageDriver，读其 Statistics
+        var parent = io_object_t()
+        var ok = IORegistryEntryGetParentEntry(media, kIOServicePlane, &parent)
+        while ok == KERN_SUCCESS {
+            let cls = IOObjectCopyClass(parent).takeRetainedValue() as String
+            if cls == "IOBlockStorageDriver" {
+                defer { IOObjectRelease(parent) }
+                guard let stats = IORegistryEntryCreateCFProperty(parent, "Statistics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] else { return nil }
+                let r = (stats["Bytes (Read)"] as? NSNumber)?.int64Value ?? 0
+                let w = (stats["Bytes (Write)"] as? NSNumber)?.int64Value ?? 0
+                return (r, w)
+            }
+            var next = io_object_t()
+            ok = IORegistryEntryGetParentEntry(parent, kIOServicePlane, &next)
+            IOObjectRelease(parent)
+            parent = next
+        }
+        return nil
+    }
+    return nil
+}
+
+/// 快速轮询 smartctl -A 提取温度（后台线程调用）
+func quickTempPoll(engine: String, deviceNode: String) -> Int? {
+    guard !engine.isEmpty else { return nil }
+    let out = runProgram(engine, ["-A", deviceNode])
+    for rawLine in out.split(separator: "\n") {
+        let line = String(rawLine)
+        if line.hasPrefix("Temperature:") {
+            return Int(line.split(separator: ":").last?.trimmingCharacters(in: .whitespaces).prefix(while: { $0.isNumber }) ?? "")
+        } else if line.hasPrefix("194 Temperature") {
+            // ATA 风格属性行：ID 名称 当前 最差 阈值 状态 原始值
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            if parts.count >= 10, let raw = Int(parts[9].prefix(while: { $0.isNumber })) { return raw }
+        }
+    }
+    return nil
+}
+
+/// 浮窗监控模型：2 秒轮询实时 I/O，6 秒轮询温度
+@MainActor
+final class FloatingMonitor: ObservableObject {
+    @Published var hasDisk = false
+    @Published var diskName = ""
+    @Published var isExternal = true
+    @Published var tempC: Int? = nil
+    @Published var readMBs: Double = 0
+    @Published var writeMBs: Double = 0
+
+    private var timer: Timer?
+    private var tick = 0
+    private var lastRead: Int64? = nil
+    private var lastWrite: Int64? = nil
+    private var lastTime: Date? = nil
+    private var engine = ""
+    private var deviceNode = ""
+    private var bsdName = ""
+
+    func start(disk: DiskHealth?, engine: String) {
+        self.engine = engine
+        guard let d = disk else {
+            hasDisk = false
+            diskName = "未检测到外置硬盘"
+            stop()
+            return
+        }
+        hasDisk = true
+        diskName = d.model
+        isExternal = !d.internalDisk
+        deviceNode = d.deviceNode
+        bsdName = d.id
+        lastRead = nil; lastWrite = nil; lastTime = nil
+        stop()
+        tick = 0
+        let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.onTick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        onTick()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func onTick() {
+        guard hasDisk else { return }
+        tick += 1
+        // 实时 I/O 速率（IOKit 累计字节差分，EMA 平滑）
+        if let s = blockIOStats(bsdName: bsdName) {
+            let now = Date()
+            if let lr = lastRead, let lw = lastWrite, let lt = lastTime {
+                let dt = now.timeIntervalSince(lt)
+                if dt > 0.2 {
+                    let r = Double(s.read - lr) / 1e6 / dt
+                    let w = Double(s.write - lw) / 1e6 / dt
+                    readMBs = readMBs * 0.5 + max(0, r) * 0.5
+                    writeMBs = writeMBs * 0.5 + max(0, w) * 0.5
+                }
+            }
+            lastRead = s.read; lastWrite = s.write; lastTime = now
+        }
+        // 温度轮询（后台线程避免阻塞 UI）
+        if tick % 3 == 1 {
+            let engine = self.engine, dev = self.deviceNode
+            Task.detached(priority: .utility) {
+                let t = quickTempPoll(engine: engine, deviceNode: dev)
+                await MainActor.run {
+                    if let t = t { self.tempC = t }
+                }
+            }
+        }
+    }
+}
+
+/// 浮窗面板：置于桌面层（不遮挡其他窗口），清屏/点桌面可见，可拖拽、不抢焦点
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class FloatingPanelController {
+    static let shared = FloatingPanelController()
+    private var panel: NSPanel?
+    private let monitor = FloatingMonitor()
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show(disk: DiskHealth?, engine: String) {
+        if panel == nil {
+            let p = FloatingPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 230, height: 52),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered, defer: false)
+            p.titleVisibility = .hidden
+            p.titlebarAppearsTransparent = true
+            p.isMovableByWindowBackground = true
+            // 桌面层：位于所有普通窗口之下，清屏/点桌面时可见（非置顶）
+            p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            p.isReleasedWhenClosed = false
+            p.backgroundColor = .clear
+            p.isOpaque = false
+            p.hidesOnDeactivate = false
+            p.contentView = NSHostingView(rootView: FloatingStatsView(monitor: monitor))
+            panel = p
+        }
+        // 停靠屏幕左下角：高度恰好卡进 Dock 条带（Dock 左侧留白），宽度收小不占 Dock 空间
+        if let screen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.main {
+            let sf = screen.frame
+            let vf = screen.visibleFrame
+            let dockStrip = max(0, vf.minY - sf.minY)   // 底部 Dock 条带高度
+            panel?.setFrame(NSRect(x: sf.minX + 5, y: sf.minY + 2, width: 240, height: max(20, dockStrip - 4)), display: true)
+            // SwiftUI 会按内容回弹尺寸，落位后二次校正：高度钳进 Dock 条带、垂直居中、贴左边
+            DispatchQueue.main.async {
+                guard let win = self.panel else { return }
+                var f = win.frame
+                f.size.height = min(f.height, max(18, dockStrip - 2))
+                f.origin.x = sf.minX + 5
+                f.origin.y = sf.minY + max(2, (dockStrip - f.height) / 2)
+                win.setFrame(f, display: true)
+            }
+        }
+        monitor.start(disk: disk, engine: engine)
+        panel?.orderFrontRegardless()
+    }
+
+    func hide() {
+        monitor.stop()
+        panel?.orderOut(nil)
+    }
+}
+
+struct FloatingStatsView: View {
+    @ObservedObject var monitor: FloatingMonitor
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(monitor.hasDisk ? Color.green : Color.gray)
+                .frame(width: 5, height: 5)
+            Text(monitor.diskName)
+                .font(.system(size: 7.5, weight: .semibold))
+                .lineLimit(1)
+            if monitor.hasDisk {
+                Text(monitor.tempC.map { "\($0)°" } ?? "—°")
+                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(tempColor)
+                HStack(spacing: 2) {
+                    Label(String(format: "%.1f", monitor.readMBs), systemImage: "arrow.down")
+                    Label(String(format: "%.1f", monitor.writeMBs), systemImage: "arrow.up")
+                }
+                .font(.system(size: 7, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .help(String(format: "读 %.2f MB/s  写 %.2f MB/s", monitor.readMBs, monitor.writeMBs))
+            } else {
+                Text("连接外置硬盘后自动显示")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 8))
+                .foregroundStyle(.tertiary)
+                .onTapGesture {
+                    FloatingPanelController.shared.hide()
+                }
+                .help("隐藏浮窗")
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .frame(width: 240)
+        .frame(maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .windowBackgroundColor).opacity(0.97)))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.08)))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+    }
+
+    private var tempColor: Color {
+        guard let t = monitor.tempC else { return .primary }
+        if t >= 60 { return .red }
+        if t >= 45 { return .orange }
+        return .green
+    }
+}
+
 // MARK: - 入口
 
 if CommandLine.arguments.contains("--dump") {
@@ -2003,6 +2270,29 @@ if let i = CommandLine.arguments.firstIndex(of: "--deeptest") {
         print(String(format: "written: %.1f GB  time: %.0fs  temp: %@ -> %@", r.totalWrittenGB, r.durationSec, tb, ta))
     } catch {
         print("[error] \(error.localizedDescription)")
+    }
+    exit(0)
+}
+
+if CommandLine.arguments.contains("--floatdump") {
+    // 浮窗数据源自检：输出第一块外置盘的实时指标
+    let engine = locateSmartctl()
+    let disks = scanDisks(smartctl: engine)
+    guard let d = disks.first(where: { !$0.internalDisk }) ?? disks.first else {
+        print("[floatdump] no disk")
+        exit(1)
+    }
+    let t1 = quickTempPoll(engine: engine, deviceNode: d.deviceNode)
+    let s1 = blockIOStats(bsdName: d.id)
+    sleep(2)
+    let s2 = blockIOStats(bsdName: d.id)
+    print("[floatdump] disk: \(d.model) (\(d.id), \(d.internalDisk ? "internal" : "external"))")
+    print("[floatdump] temp: \(t1.map { "\($0)C" } ?? "-")")
+    if let a = s1, let b = s2 {
+        let dt: Double = 2.0
+        print(String(format: "[floatdump] io rates (2s sample): read %.2f MB/s  write %.2f MB/s", Double(b.read - a.read) / 1e6 / dt, Double(b.write - a.write) / 1e6 / dt))
+    } else {
+        print("[floatdump] blockIOStats: unavailable for \(d.id)")
     }
     exit(0)
 }
