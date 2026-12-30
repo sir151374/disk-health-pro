@@ -984,6 +984,10 @@ final class DiskStore: ObservableObject {
     @Published var showFloatingPanel: Bool = UserDefaults.standard.bool(forKey: "showFloatingPanel") {
         didSet { UserDefaults.standard.set(showFloatingPanel, forKey: "showFloatingPanel") }
     }
+    /// 浮窗监控的磁盘："auto" = 外置优先，否则为磁盘 id（如 disk0/disk4）
+    @Published var floatingDiskID: String = UserDefaults.standard.string(forKey: "floatingDiskID") ?? "auto" {
+        didSet { UserDefaults.standard.set(floatingDiskID, forKey: "floatingDiskID") }
+    }
     /// 截图期间临时置真：展开所有内嵌滚动区/折叠区，保证截图包含全部信息
     @Published var captureExpands = false
 
@@ -1214,7 +1218,19 @@ struct ContentView: View {
                     Label("浮窗", systemImage: "thermometer")
                 }
                 .toggleStyle(.button)
-                .help("桌面浮窗：外置盘温度与读写速率（置于桌面层，不遮挡窗口）")
+                .help("桌面浮窗：磁盘温度与读写速率（置于桌面层，不遮挡窗口）")
+            }
+            ToolbarItem(placement: .automatic) {
+                Picker("浮窗磁盘", selection: $store.floatingDiskID) {
+                    Text("自动（外置优先）").tag("auto")
+                    Divider()
+                    ForEach(store.disks) { d in
+                        Text("\(d.model) (\(d.id))").tag(d.id)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(width: 170)
+                .help("选择左下角浮窗监控的磁盘（温度与读写速率）")
             }
         }
         .onAppear {
@@ -1227,15 +1243,24 @@ struct ContentView: View {
         .onChange(of: store.showFloatingPanel) {
             syncFloatingPanel()
         }
+        .onChange(of: store.floatingDiskID) {
+            syncFloatingPanel()
+        }
         .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { _ in
             if store.autoRefresh && !store.isScanning { store.refresh() }
         }
     }
 
-    /// 同步桌面浮窗状态：优先监控外置盘
+    /// 同步桌面浮窗状态：按用户选择的目标盘监控，"auto" 时外置优先
     private func syncFloatingPanel() {
         if store.showFloatingPanel {
-            let target = store.disks.first(where: { !$0.internalDisk }) ?? store.disks.first
+            let target: DiskHealth?
+            if store.floatingDiskID != "auto",
+               let d = store.disks.first(where: { $0.id == store.floatingDiskID }) {
+                target = d
+            } else {
+                target = store.disks.first(where: { !$0.internalDisk }) ?? store.disks.first
+            }
             FloatingPanelController.shared.show(disk: target, engine: store.enginePath)
         } else {
             FloatingPanelController.shared.hide()
@@ -2026,7 +2051,7 @@ final class FloatingMonitor: ObservableObject {
         self.engine = engine
         guard let d = disk else {
             hasDisk = false
-            diskName = "未检测到外置硬盘"
+            diskName = "磁盘未连接"
             stop()
             return
         }
